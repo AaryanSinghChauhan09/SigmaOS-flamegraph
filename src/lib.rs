@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! SigmaOS-flamegraph — folded-stack parser & SVG renderer.
 //!
 //! Parses collapsed stack files ("frame1;frame2;... N"), builds
