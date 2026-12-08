@@ -1,246 +1,228 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
-//! SigmaOS-flamegraph: flamegraph component model.
+//! SigmaOS-flamegraph — folded-stack parser & SVG renderer.
 //!
-//! Real implementation: flamegraph_items, events, validation, deterministic storage.
-//! Replaces the placeholder stub.
+//! Parses collapsed stack files ("frame1;frame2;... N"), builds
+//! a flame tree, computes widths by sample count, and emits
+//! standalone SVG with hover titles.
 
 use std::collections::BTreeMap;
-use std::fmt;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FlamegraphItem {
-    pub id: String,
+#[derive(Debug, Clone)]
+pub struct Frame {
     pub name: String,
-    pub kind: String,
-    pub detail: String,
+    pub value: u64, // total samples in this frame (incl. children)
+    pub children: Vec<Frame>,
+    pub depth: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Event {
-    pub id: String,
-    pub subject: String,
-    pub detail: String,
-    pub timestamp: u64,
-}
-
-#[derive(Debug)]
-pub enum FlamegraphError {
-    EmptyFlamegraphItemName,
-    DuplicateFlamegraphItem(String),
-    EmptyEventSubject,
-    Io(std::io::Error),
-    CorruptLine(usize),
-}
-
-impl fmt::Display for FlamegraphError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::EmptyFlamegraphItemName => write!(f, "flamegraph_item name must not be empty"),
-            Self::DuplicateFlamegraphItem(id) => write!(f, "duplicate flamegraph_item {:?}", id),
-            Self::EmptyEventSubject => write!(f, "event subject must not be empty"),
-            Self::Io(e) => write!(f, "io error: {e}"),
-            Self::CorruptLine(n) => write!(f, "corrupt store line {n}"),
-        }
+/// Parse one folded line: "a;b;c 42".
+pub fn parse_line(line: &str) -> Option<(Vec<String>, u64)> {
+    let line = line.trim();
+    if line.is_empty() {
+        return None;
     }
+    let (stack, count) = line.rsplit_once(' ')?;
+    let n: u64 = count.trim().parse().ok()?;
+    let frames: Vec<String> = stack
+        .split(';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect();
+    if frames.is_empty() {
+        return None;
+    }
+    Some((frames, n))
 }
 
-impl std::error::Error for FlamegraphError {}
+/// Parse whole file.
+pub fn parse(text: &str) -> Vec<(Vec<String>, u64)> {
+    text.lines().filter_map(parse_line).collect()
+}
 
-pub struct Flamegraph {
+/// Build flame tree from folded stacks.
+pub fn build(stacks: &[(Vec<String>, u64)]) -> Vec<Frame> {
+    let mut roots: Vec<Frame> = Vec::new();
+    for (path, n) in stacks {
+        insert(&mut roots, path, *n, 0);
+    }
+    roots
+}
+
+fn insert(frames: &mut Vec<Frame>, path: &[String], n: u64, depth: usize) {
+    if path.is_empty() {
+        return;
+    }
+    let name = path[0].clone();
+    let pos = frames.iter().position(|f| f.name == name);
+    let idx = match pos {
+        Some(i) => i,
+        None => {
+            frames.push(Frame {
+                name,
+                value: 0,
+                children: Vec::new(),
+                depth,
+            });
+            frames.len() - 1
+        }
+    };
+    frames[idx].value += n;
+    insert(&mut frames[idx].children, &path[1..], n, depth + 1);
+}
+
+/// Total samples.
+pub fn total(stacks: &[(Vec<String>, u64)]) -> u64 {
+    stacks.iter().map(|(_, n)| n).sum()
+}
+
+/// Flatten tree to render list: (depth, name, value, x_offset_ratio, width_ratio).
+#[derive(Debug, Clone)]
+pub struct Rect {
+    pub depth: usize,
     pub name: String,
-    flamegraph_items: BTreeMap<String, FlamegraphItem>,
-    events: BTreeMap<String, Event>,
+    pub value: u64,
+    pub x: f64,     // 0..1 fraction of width
+    pub width: f64, // fraction of total
 }
 
-impl Flamegraph {
-    pub fn new(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            flamegraph_items: BTreeMap::new(),
-            events: BTreeMap::new(),
-        }
-    }
+/// Layout tree into rectangles (icicle/flame order).
+pub fn layout(roots: &[Frame], total: u64) -> Vec<Rect> {
+    let mut out = Vec::new();
+    layout_rec(roots, total as f64, 0.0, 0, &mut out);
+    out
+}
 
-    pub fn add_flamegraph_item(&mut self, item: FlamegraphItem) -> Result<(), FlamegraphError> {
-        if item.name.trim().is_empty() {
-            return Err(FlamegraphError::EmptyFlamegraphItemName);
-        }
-        let id = item.id.clone();
-        if self.flamegraph_items.contains_key(&id) {
-            return Err(FlamegraphError::DuplicateFlamegraphItem(id.clone()));
-        }
-        self.flamegraph_items.insert(id, item);
-        Ok(())
-    }
-
-    pub fn flamegraph_item_count(&self) -> usize {
-        self.flamegraph_items.len()
-    }
-
-    pub fn get_flamegraph_item(&self, id: &str) -> Option<&FlamegraphItem> {
-        self.flamegraph_items.get(id)
-    }
-
-    pub fn add_event(&mut self, event: Event) -> Result<(), FlamegraphError> {
-        if event.subject.trim().is_empty() {
-            return Err(FlamegraphError::EmptyEventSubject);
-        }
-        self.events.insert(event.id.clone(), event);
-        Ok(())
-    }
-
-    pub fn event_count(&self) -> usize {
-        self.events.len()
-    }
-
-    pub fn get_event(&self, id: &str) -> Option<&Event> {
-        self.events.get(id)
-    }
-    /// Iterate all items in deterministic (id-sorted) order.
-    pub fn flamegraph_items(&self) -> impl Iterator<Item = &FlamegraphItem> {
-        self.flamegraph_items.values()
-    }
-
-    /// Iterate all events in deterministic (id-sorted) order.
-    pub fn events(&self) -> impl Iterator<Item = &Event> {
-        self.events.values()
-    }
-
-    /// Persist items and events to `path` in a tab-separated text format.
-    /// Field tabs/newlines are flattened to spaces on write.
-    pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
-        let flat = |s: &str| s.replace(['\t', '\n', '\r'], " ");
-        let mut out = String::new();
-        for it in self.flamegraph_items.values() {
-            out.push_str(&format!(
-                "M\t{}\t{}\t{}\t{}\n",
-                flat(&it.id),
-                flat(&it.name),
-                flat(&it.kind),
-                flat(&it.detail)
-            ));
-        }
-        for e in self.events.values() {
-            out.push_str(&format!(
-                "E\t{}\t{}\t{}\t{}\n",
-                flat(&e.id),
-                flat(&e.subject),
-                flat(&e.detail),
-                e.timestamp
-            ));
-        }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(path, out)
-    }
-
-    /// Load items and events previously written by `save_to`.
-    /// Missing files yield an empty store; malformed lines are rejected.
-    pub fn load_from(path: &std::path::Path) -> Result<Self, FlamegraphError> {
-        let mut store = Self::new("default");
-        let text = match std::fs::read_to_string(path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(store),
-            Err(e) => return Err(FlamegraphError::Io(e)),
+fn layout_rec(frames: &[Frame], total: f64, x0: f64, depth: usize, out: &mut Vec<Rect>) {
+    let mut x = x0;
+    for f in frames {
+        let w = if total > 0.0 {
+            f.value as f64 / total
+        } else {
+            0.0
         };
-        for (lineno, line) in text.lines().enumerate() {
-            let bad = || FlamegraphError::CorruptLine(lineno + 1);
-            let fields: Vec<&str> = line.split('\t').collect();
-            match fields.as_slice() {
-                ["M", id, name, kind, detail] => {
-                    store
-                        .add_flamegraph_item(FlamegraphItem {
-                            id: (*id).into(),
-                            name: (*name).into(),
-                            kind: (*kind).into(),
-                            detail: (*detail).into(),
-                        })
-                        .map_err(|_| bad())?;
-                }
-                ["E", id, subject, detail, ts] => {
-                    let timestamp = ts.parse::<u64>().map_err(|_| bad())?;
-                    store
-                        .add_event(Event {
-                            id: (*id).into(),
-                            subject: (*subject).into(),
-                            detail: (*detail).into(),
-                            timestamp,
-                        })
-                        .map_err(|_| bad())?;
-                }
-                _ => return Err(bad()),
-            }
-        }
-        Ok(store)
+        out.push(Rect {
+            depth,
+            name: f.name.clone(),
+            value: f.value,
+            x,
+            width: w,
+        });
+        layout_rec(&f.children, total, x, depth + 1, out);
+        x += w;
     }
+}
+
+/// Sanitize frame name for SVG/XML.
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+/// Render SVG flamegraph.
+/// width/height in px, frame_height px per level.
+pub fn render_svg(stacks: &[(Vec<String>, u64)], title: &str) -> String {
+    let roots = build(stacks);
+    let tot = total(stacks).max(1);
+    let rects = layout(&roots, tot);
+    let max_depth = rects.iter().map(|r| r.depth).max().unwrap_or(0);
+    let w_px: f64 = 1200.0;
+    let h_px: f64 = 16.0 * (max_depth as f64 + 1.0) + 30.0;
+    let fh = 16.0f64;
+    let mut svg = String::new();
+    svg.push_str(&format!("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w_px}\" height=\"{h_px}\" font-family=\"monospace\">\n"));
+    svg.push_str("<rect width=\"100%\" height=\"100%\" fill=\"#ffffff\"/>\n");
+    svg.push_str(&format!(
+        "<text x=\"10\" y=\"15\" font-size=\"13\">{}</text>\n",
+        xml_escape(title)
+    ));
+    for r in &rects {
+        let x = r.x * w_px;
+        let w = (r.width * w_px).max(0.5);
+        let y = 20.0 + r.depth as f64 * fh;
+        // deterministic color from name hash
+        let h: u64 = r
+            .name
+            .bytes()
+            .fold(5381, |a, b| a.wrapping_mul(33).wrapping_add(b as u64));
+        let hue = (h % 360) as f64;
+        let color = format!("hsl({hue:.0},70%,55%)");
+        let pct = r.value as f64 / tot as f64 * 100.0;
+        svg.push_str(&format!(
+            "<rect x=\"{x:.1}\" y=\"{y:.0}\" width=\"{w:.1}\" height=\"{fh:.0}\" fill=\"{color}\" stroke=\"#333\" stroke-width=\"0.5\">\n<title>{} ({} samples, {:.1}%)</title>\n</rect>\n",
+            xml_escape(&r.name), r.value, pct
+        ));
+        // label if wide enough
+        if w > 40.0 {
+            let label: String = r.name.chars().take((w as usize / 7).max(1)).collect();
+            svg.push_str(&format!(
+                "<text x=\"{:.1}\" y=\"{:.0}\" font-size=\"10\" fill=\"#000\">{}</text>\n",
+                x + 2.0,
+                y + 11.0,
+                xml_escape(&label)
+            ));
+        }
+    }
+    svg.push_str("</svg>\n");
+    svg
+}
+
+/// Top frames by total value (flattened).
+pub fn top_frames(stacks: &[(Vec<String>, u64)], n: usize) -> Vec<(String, u64)> {
+    let mut agg: BTreeMap<String, u64> = BTreeMap::new();
+    for (path, count) in stacks {
+        for f in path {
+            *agg.entry(f.clone()).or_default() += count;
+        }
+    }
+    let mut v: Vec<_> = agg.into_iter().collect();
+    v.sort_by_key(|a| std::cmp::Reverse(a.1));
+    v.truncate(n);
+    v
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn sample_flamegraph_item(id: &str, name: &str) -> FlamegraphItem {
-        FlamegraphItem {
-            id: id.into(),
-            name: name.into(),
-            kind: "default".into(),
-            detail: String::new(),
-        }
+    #[test]
+    fn parse_folded() {
+        let v = parse("main;foo;bar 10\nmain;foo;baz 5\nother 2\n");
+        assert_eq!(v.len(), 3);
+        assert_eq!(v[0].1, 10);
+        assert_eq!(v[0].0, vec!["main", "foo", "bar"]);
     }
 
     #[test]
-    fn test_create() {
-        let m = Flamegraph::new("Flamegraph");
-        assert_eq!(m.name, "Flamegraph");
-        assert_eq!(m.flamegraph_item_count(), 0);
-        assert_eq!(m.event_count(), 0);
+    fn build_tree_values() {
+        let stacks = vec![
+            (vec!["a".to_string(), "b".to_string()], 10),
+            (vec!["a".to_string(), "c".to_string()], 5),
+        ];
+        let roots = build(&stacks);
+        assert_eq!(roots.len(), 1);
+        assert_eq!(roots[0].value, 15);
+        assert_eq!(roots[0].children.len(), 2);
     }
 
     #[test]
-    fn test_add_flamegraph_item() {
-        let mut m = Flamegraph::new("Flamegraph");
-        m.add_flamegraph_item(sample_flamegraph_item("a1", "Alpha"))
-            .unwrap();
-        assert_eq!(m.flamegraph_item_count(), 1);
-        assert!(m.get_flamegraph_item("a1").is_some());
+    fn svg_renders() {
+        let stacks = vec![(vec!["main".into(), "work".into()], 100)];
+        let svg = render_svg(&stacks, "test");
+        assert!(svg.contains("<svg"));
+        assert!(svg.contains("main"));
+        assert!(svg.contains("work"));
     }
 
     #[test]
-    fn test_empty_name_rejected() {
-        let mut m = Flamegraph::new("Flamegraph");
-        assert!(m
-            .add_flamegraph_item(sample_flamegraph_item("x", "   "))
-            .is_err());
-    }
-
-    #[test]
-    fn test_duplicate_rejected() {
-        let mut m = Flamegraph::new("Flamegraph");
-        m.add_flamegraph_item(sample_flamegraph_item("x", "One"))
-            .unwrap();
-        assert!(m
-            .add_flamegraph_item(sample_flamegraph_item("x", "Two"))
-            .is_err());
-    }
-
-    #[test]
-    fn test_event_validation() {
-        let mut m = Flamegraph::new("Flamegraph");
-        let bad = Event {
-            id: "e1".into(),
-            subject: "".into(),
-            detail: String::new(),
-            timestamp: 0,
-        };
-        assert!(m.add_event(bad).is_err());
-        let good = Event {
-            id: "e1".into(),
-            subject: "boot".into(),
-            detail: String::new(),
-            timestamp: 1,
-        };
-        m.add_event(good).unwrap();
-        assert_eq!(m.event_count(), 1);
+    fn top_frames_agg() {
+        let stacks = vec![
+            (vec!["a".into(), "b".into()], 10),
+            (vec!["a".into(), "c".into()], 5),
+        ];
+        let top = top_frames(&stacks, 2);
+        assert_eq!(top[0].0, "a");
+        assert_eq!(top[0].1, 15);
     }
 }
