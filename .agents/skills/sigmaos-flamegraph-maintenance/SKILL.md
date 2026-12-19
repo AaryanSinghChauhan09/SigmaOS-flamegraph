@@ -1,6 +1,6 @@
 ---
 name: sigmaos-flamegraph-maintenance
-description: Maintain SigmaOS-flamegraph (system): FlameGraph
+description: "Maintain SigmaOS-flamegraph (system): FlameGraph"
 ---
 
 # SigmaOS-flamegraph Maintenance & Parity Skill
