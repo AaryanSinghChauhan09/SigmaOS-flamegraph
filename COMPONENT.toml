@@ -3,7 +3,7 @@ name = "SigmaOS-flamegraph"
 tier = 2
 stability = "beta"
 language = "rust"
-description = "FlameGraph"
+description = "SigmaOS-flamegraph — Observability component for SigmaOS."
 upstream = []
 
 [contract]
