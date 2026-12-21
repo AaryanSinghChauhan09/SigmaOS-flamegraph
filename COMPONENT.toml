@@ -7,7 +7,7 @@ description = "folded-stack parser & SVG renderer"
 upstream = []
 
 [contract]
-provides = ["component"]
+provides = ["sigmaos-flamegraph"]
 depends_on = []
 
 [maturity]
