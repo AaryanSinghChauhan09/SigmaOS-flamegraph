@@ -4,7 +4,7 @@
 
 ## 1. Current Working Status
 
-- **Description:** FlameGraph
+- **Description:** folded-stack parser & SVG renderer
 - **Working State:** **Implemented & Tested**
 - **Component Metadata:** Name `SigmaOS-flamegraph` · Version `0.1.0` · Kind `observability` · Category `Observability`
 - **Declared Maturity:** `Implemented` | **Active Registry (`COMPONENTS-ACTIVE.toml`):** No

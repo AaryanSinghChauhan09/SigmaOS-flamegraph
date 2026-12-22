@@ -1,6 +1,6 @@
 # SigmaOS-flamegraph
 
-- **Description:** SigmaOS-flamegraph — Observability component for SigmaOS.
+- **Description:** folded-stack parser & SVG renderer
 - **Language:** rust · **Maturity:** Implemented
 - **Implementation:** Rust crate — 2 source file(s), ~314 non-empty LOC
 - **Tests:** `tests/` present
