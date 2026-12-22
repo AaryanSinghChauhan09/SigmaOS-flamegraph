@@ -4,7 +4,7 @@ FlameGraph
 
 ## Component contract
 
-- **Provides:** component
+- **Provides:** `sigmaos-flamegraph`
 - **Maturity:** Implemented
 - **Language:** rust
 
